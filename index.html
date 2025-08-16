@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Encrypted RAM Chat</title>
+  <style>
+    body { font-family: sans-serif; background:#111; color:#eee; padding:20px; }
+    textarea, input { width:100%; margin:5px 0; padding:10px; border-radius:8px; }
+    #chat { border:1px solid #444; height:200px; overflow-y:auto; padding:10px; background:#222; }
+    button { padding:10px 15px; margin:5px; border-radius:8px; cursor:pointer; }
+    #instructions { background:#222; padding:15px; border-radius:10px; margin-bottom:15px; }
+    code { background:#333; padding:2px 6px; border-radius:5px; color:#8f8; }
+  </style>
+</head>
+<body>
+  <h2>🔒 Encrypted In-RAM Chat</h2>
+
+  <div id="instructions">
+    <h3>How to Use:</h3>
+    <ol>
+      <li>Both users open this page in their browsers.</li>
+      <li>Enter the <b>same passphrase</b> (used for encryption).</li>
+      <li>User A clicks <code>Create Offer</code>, copies the JSON, and sends it to User B.</li>
+      <li>User B pastes A’s offer into <code>Remote</code>, clicks <code>Set Remote</code>, then clicks <code>Create Answer</code>.</li>
+      <li>User B copies the answer JSON and sends it back to User A.</li>
+      <li>User A pastes B’s answer into <code>Remote</code> and clicks <code>Set Remote</code>.</li>
+      <li>Once the channel opens, start chatting! Messages are AES-GCM encrypted in RAM.</li>
+    </ol>
+    <p><i>Note: Without a TURN server, this may not work on all networks (e.g., mobile or corporate NATs).</i></p>
+  </div>
+
+  <label>Passphrase:</label>
+  <input id="pass" type="password" placeholder="shared secret passphrase">
+
+  <div>
+    <button onclick="createOffer()">Create Offer</button>
+    <button onclick="createAnswer()">Create Answer</button>
+  </div>
+
+  <textarea id="local" placeholder="Your Offer/Answer"></textarea>
+  <textarea id="remote" placeholder="Paste Remote Offer/Answer here"></textarea>
+  <button onclick="setRemote()">Set Remote</button>
+
+  <h3>Chat</h3>
+  <div id="chat"></div>
+  <input id="msg" placeholder="Type message..." onkeydown="if(event.key==='Enter') sendMessage()">
+
+  <script>
+    let pc = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    });
+    let channel;
+    let key;
+
+    async function getKey(pass){
+      let enc = new TextEncoder().encode(pass);
+      let baseKey = await crypto.subtle.importKey("raw", enc, "PBKDF2", false, ["deriveKey"]);
+      return crypto.subtle.deriveKey(
+        {name:"PBKDF2", salt:new TextEncoder().encode("chat-salt"), iterations:100000, hash:"SHA-256"},
+        baseKey,
+        {name:"AES-GCM", length:256},
+        false,
+        ["encrypt","decrypt"]
+      );
+    }
+
+    async function encryptMessage(text){
+      let iv = crypto.getRandomValues(new Uint8Array(12));
+      let ct = await crypto.subtle.encrypt({name:"AES-GCM", iv}, key, new TextEncoder().encode(text));
+      return JSON.stringify({iv:Array.from(iv), data:Array.from(new Uint8Array(ct))});
+    }
+
+    async function decryptMessage(payload){
+      let obj = JSON.parse(payload);
+      let iv = new Uint8Array(obj.iv);
+      let data = new Uint8Array(obj.data);
+      let pt = await crypto.subtle.decrypt({name:"AES-GCM", iv}, key, data);
+      return new TextDecoder().decode(pt);
+    }
+
+    function log(msg){ 
+      let chat = document.getElementById("chat");
+      chat.innerHTML += msg+"<br>"; 
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    function setupChannel(c){
+      channel = c;
+      channel.onmessage = async e=>{
+        try {
+          let txt = await decryptMessage(e.data);
+          log("<b>Peer:</b> "+txt);
+        } catch {
+          log("<i>Failed to decrypt message</i>");
+        }
+      };
+      channel.onopen = ()=> log("<i>Channel open — start chatting!</i>");
+      channel.onclose = ()=> log("<i>Channel closed.</i>");
+    }
+
+    pc.ondatachannel = e => setupChannel(e.channel);
+
+    async function createOffer(){
+      key = await getKey(document.getElementById("pass").value);
+      setupChannel(pc.createDataChannel("chat"));
+
+      let offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      await new Promise(resolve => {
+        if (pc.iceGatheringState === "complete") resolve();
+        else pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === "complete") resolve();
+        };
+      });
+
+      document.getElementById("local").value = JSON.stringify(pc.localDescription);
+    }
+
+    async function createAnswer(){
+      if (!pc.remoteDescription) {
+        log("<i>Error: You must paste an offer and click Set Remote first.</i>");
+        return;
+      }
+      key = await getKey(document.getElementById("pass").value);
+
+      let answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      await new Promise(resolve => {
+        if (pc.iceGatheringState === "complete") resolve();
+        else pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === "complete") resolve();
+        };
+      });
+
+      document.getElementById("local").value = JSON.stringify(pc.localDescription);
+    }
+
+    async function setRemote(){
+      try {
+        let desc = JSON.parse(document.getElementById("remote").value);
+        await pc.setRemoteDescription(desc);
+        log(`<i>Remote ${desc.type} set</i>`);
+      } catch(err){
+        log("<i>Invalid remote description JSON</i>");
+      }
+    }
+
+    async function sendMessage(){
+      let txt = document.getElementById("msg").value;
+      if(txt && channel && channel.readyState === "open"){
+        let enc = await encryptMessage(txt);
+        channel.send(enc);
+        log("<b>You:</b> "+txt);
+        document.getElementById("msg").value="";
+      } else {
+        log("<i>Channel not ready yet</i>");
+      }
+    }
+  </script>
+</body>
+</html>
